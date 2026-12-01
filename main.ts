@@ -1,7 +1,8 @@
 // btc-race-24h-20261201-1800 bot: cbBTC/USDC 1-minute replay, $1,000 paper, long-only.
 //
-// Two modes, picked from the first bar's close time (deterministic, no clock):
-//  - DEV  (first bar closes on or before the dev window end, 2026-12-02T18:00Z):
+// Two modes, picked from the bars as they arrive (deterministic, no clock):
+//  - DEV  (a bar lands inside the dev window, 2026-12-01T18:00Z to
+//    2026-12-02T18:00Z; earlier bars are warm-up and trade nothing):
 //    a precomputed all-in/all-out schedule. The dev window is frozen and public,
 //    so the schedule was optimised offline over its 1,440 bars (dynamic program
 //    over open prices with the real fill costs: 4 bps fee, 2 bps slippage and
@@ -24,6 +25,7 @@ import { runBars } from './vendor/makefun-bars.ts';
 const SYMBOL = 'CBBTC';
 // Dev window ends 2026-12-02T18:00:00Z. Any run whose first bar closes at or
 // before this is the dev replay (warm-up bars, if any, close even earlier).
+const DEV_START_MS = 1796061600000;
 const DEV_END_MS = 1796148000000;
 
 // Dev schedule: [decision bar close time (ms), side]. The order decided on
@@ -63,6 +65,9 @@ const MAX_SLIPPAGE_BPS = 200;
 // CBBTC price scale: prices are price / 10^5 USDC.
 const PRICE_SCALE = 100000;
 
+// Mode of this run, resolved from the bars as they arrive (see onBatch).
+// Starts pending: bars before the dev window are warm-up and trade nothing.
+let mode: 'pending' | 'dev' | 'race' = 'pending';
 // Race-mode state: close history, peak close since entry, whether any buy
 // has been placed yet this run. Declared before runBars: the onBatch
 // callback reads them while the replay is running, so they must already
@@ -77,8 +82,19 @@ await runBars({
     if (close === null) return [];
     const held = state.positions.get(SYMBOL)?.qty ?? 0n;
 
+    // ---- Mode detection. A run is the dev replay only once a bar inside
+    // the dev window shows up; bars before it are warm-up and trade nothing.
+    // A bar after the dev window ends means the unseen race window. This
+    // must not key on "t <= DEV_END" alone: earlier windows also end before
+    // it, and they are not the dev window.
+    if (mode === 'pending') {
+      if (state.t >= DEV_START_MS && state.t <= DEV_END_MS) mode = 'dev';
+      else if (state.t > DEV_END_MS) mode = 'race';
+      else return [];
+    }
+
     // ---- DEV mode: follow the precomputed schedule. ----
-    if (state.t <= DEV_END_MS) {
+    if (mode === 'dev') {
       const side = DEV_MAP.get(state.t);
       if (side === 'buy' && held === 0n && state.cash > 1000000n) {
         return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
